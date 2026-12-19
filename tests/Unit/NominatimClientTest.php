@@ -3,25 +3,30 @@
 namespace Wexample\SymfonyRemoteNominatim\Tests\Unit;
 
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 use Symfony\Component\Cache\Adapter\ArrayAdapter;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
-use Symfony\Component\DependencyInjection\Reference;
 use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\HttpClient\Response\MockResponse;
+use Symfony\Contracts\HttpClient\HttpClientInterface;
+use Wexample\PhpApi\Common\ClientOptions;
 use Wexample\PhpRemote\Enum\RemoteState;
+use Wexample\PhpRemote\Exception\RemoteNotConfiguredException;
 use Wexample\PhpRemote\Interface\RateLimiterInterface;
 use Wexample\SymfonyGeo\Class\GeoPoint;
 use Wexample\SymfonyGeo\Entity\Country;
 use Wexample\SymfonyGeo\Interface\GeoLocatedInterface;
 use Wexample\SymfonyGeo\Interface\PostalAddressInterface;
 use Wexample\SymfonyGeo\Service\GeocodingService;
-use Wexample\SymfonyRemote\Class\SymfonyRateLimiter;
+use Wexample\SymfonyRemote\Tests\Traits\TestCase\RemoteTestCaseTrait;
 use Wexample\SymfonyRemoteNominatim\DependencyInjection\WexampleSymfonyRemoteNominatimExtension;
 use Wexample\SymfonyRemoteNominatim\Exception\NominatimException;
 use Wexample\SymfonyRemoteNominatim\Service\NominatimClient;
 
 class NominatimClientTest extends TestCase
 {
+    use RemoteTestCaseTrait;
+
     private function address(
         ?string $street,
         ?string $postCode = null,
@@ -109,7 +114,40 @@ class NominatimClientTest extends TestCase
 
         $this->assertSame(RemoteState::Up, $up->checkStatus()->state);
         $this->assertSame(RemoteState::Down, $importing->checkStatus()->state);
-        $this->assertSame(RemoteState::Unconfigured, (new NominatimClient(new MockHttpClient(), null))->checkStatus()->state);
+    }
+
+    public function testItFollowsTheNormOfTheRemotes(): void
+    {
+        $build = static fn (HttpClientInterface $http): NominatimClient => new NominatimClient($http, 'http://nominatim', options: new ClientOptions(retries: 3, retryDelay: 30));
+
+        $this->assertRemoteIsNamed($build(new MockHttpClient([])));
+        $this->assertRemoteChecksOnce($build);
+        $this->assertRemoteReadsUnconfigured(static fn (HttpClientInterface $http): NominatimClient => new NominatimClient($http));
+    }
+
+    public function testAServiceOutOfReachIsAFailureOfThePackagesOwnCarryingItsKey(): void
+    {
+        $client = new NominatimClient(new MockHttpClient(new MockResponse('', ['error' => 'Connection refused'])), 'http://nominatim');
+
+        try {
+            $client->geocode($this->address('1 rue de la Paix', city: 'Paris'));
+            $this->fail('No exception.');
+        } catch (NominatimException $exception) {
+            $this->assertSame(NominatimClient::KEY, $exception->remoteKey);
+        }
+    }
+
+    public function testARefusalIsNotAskedAgainWhateverTheRetries(): void
+    {
+        $http = new MockHttpClient([new MockResponse('Bad request', ['http_code' => 400]), new MockResponse('[]')]);
+
+        try {
+            (new NominatimClient($http, 'http://nominatim', options: new ClientOptions(retries: 2, retryDelay: 0)))->geocode($this->address('1 rue de la Paix', city: 'Paris'));
+            $this->fail('No exception.');
+        } catch (NominatimException) {
+        }
+
+        $this->assertSame(1, $http->getRequestsCount());
     }
 
     public function testItIsTheGeocoderOfGeo(): void
@@ -226,33 +264,54 @@ class NominatimClientTest extends TestCase
         $this->assertSame(1, $limiter->acquired);
     }
 
-    public function testTheLimiterIsTheFrameworksOneASecond(): void
+    public function testTheQuotaIsSymfonyRemotesOneASecond(): void
     {
         $container = new ContainerBuilder();
         $extension = new WexampleSymfonyRemoteNominatimExtension();
 
         $extension->prepend($container);
         $this->assertSame(
+            ['policy' => 'fixed_window', 'limit' => 1, 'interval' => '1 second'],
+            $container->getExtensionConfig('wexample_symfony_remote')[0]['rate_limits'][NominatimClient::KEY]
+        );
+        // The limiter's name is unchanged: what an app overrides under `framework.rate_limiter`.
+        $this->assertSame(
             ['policy' => 'fixed_window', 'limit' => 1, 'interval' => '1 second', 'lock_factory' => 'auto'],
-            $container->getExtensionConfig('framework')[0]['rate_limiter'][WexampleSymfonyRemoteNominatimExtension::LIMITER]
+            $container->getExtensionConfig('framework')[0]['rate_limiter']['wexample_remote_nominatim']
         );
 
         $extension->load([['url' => 'https://'.NominatimClient::PUBLIC_HOST]], $container);
-        $limiter = $container->getDefinition(WexampleSymfonyRemoteNominatimExtension::SERVICE_RATE_LIMITER);
-        $this->assertSame(SymfonyRateLimiter::class, $limiter->getClass());
-        $this->assertEquals(
-            [new Reference('limiter.'.WexampleSymfonyRemoteNominatimExtension::LIMITER), 'create'],
-            $limiter->getArgument(0)->getFactory()
-        );
         $this->assertSame(
-            WexampleSymfonyRemoteNominatimExtension::SERVICE_RATE_LIMITER,
+            'wexample_symfony_remote.rate_limiter.nominatim',
             (string) $container->getDefinition(NominatimClient::class)->getArgument('$rateLimiter')
         );
     }
 
+    public function testTheExtensionBuildsItFromTheBundlesConfiguration(): void
+    {
+        $limiter = new class () implements RateLimiterInterface {
+            public function acquire(): void
+            {
+            }
+        };
+
+        $client = $this->buildRemoteService(
+            new WexampleSymfonyRemoteNominatimExtension(),
+            NominatimClient::class,
+            ['url' => 'https://'.NominatimClient::PUBLIC_HOST, 'user_agent' => 'app/2.0', 'options' => ['timeout' => 10]],
+            prepare: static fn (ContainerBuilder $container) => $container->register('wexample_symfony_remote.rate_limiter.nominatim', $limiter::class),
+        );
+
+        $this->assertTrue($client->isConfigured());
+        $this->assertEquals(new ClientOptions(timeout: 10), (new ReflectionProperty($client, 'options'))->getValue($client));
+        $this->assertSame(['User-Agent' => 'app/2.0'], (new ReflectionProperty($client, 'headers'))->getValue($client));
+        $this->assertInstanceOf($limiter::class, (new ReflectionProperty($client, 'rateLimiter'))->getValue($client));
+    }
+
     public function testWithoutUrlNothingIsAsked(): void
     {
-        $this->expectException(NominatimException::class);
+        // No failure of the service: what a guard passes over without reporting it.
+        $this->expectException(RemoteNotConfiguredException::class);
 
         (new NominatimClient(new MockHttpClient(), null))->geocode($this->address('1 rue de la Paix', city: 'Paris'));
     }

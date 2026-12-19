@@ -2,16 +2,19 @@
 
 namespace Wexample\SymfonyRemoteNominatim\Service;
 
+use RuntimeException;
 use Symfony\Contracts\Cache\CacheInterface;
 use Symfony\Contracts\Cache\ItemInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
 use Symfony\Contracts\HttpClient\ResponseInterface;
+use Throwable;
+use Wexample\PhpApi\Common\ClientOptions;
 use Wexample\PhpRemote\Class\RemoteStatus;
 use Wexample\PhpRemote\Interface\RateLimiterInterface;
-use Wexample\PhpRemote\Interface\RemoteInterface;
 use Wexample\SymfonyGeo\Class\GeoPoint;
 use Wexample\SymfonyGeo\Interface\GeocoderInterface;
 use Wexample\SymfonyGeo\Interface\PostalAddressInterface;
+use Wexample\SymfonyRemote\Class\AbstractHttpRemote;
 use Wexample\SymfonyRemoteNominatim\Exception\NominatimException;
 
 /**
@@ -24,9 +27,14 @@ use Wexample\SymfonyRemoteNominatim\Exception\NominatimException;
  * Against the public instance, requests wait their turn on the rate limiter,
  * one a second for every process of the app; a self-hosted one is asked as
  * fast as it answers.
+ *
+ * A service out of reach, or refusing the search, raises a NominatimException;
+ * asked without its URL, a RemoteNotConfiguredException.
  */
-class NominatimClient implements GeocoderInterface, RemoteInterface
+class NominatimClient extends AbstractHttpRemote implements GeocoderInterface
 {
+    public const string KEY = 'nominatim';
+
     public const string PUBLIC_HOST = 'nominatim.openstreetmap.org';
 
     /**
@@ -36,19 +44,30 @@ class NominatimClient implements GeocoderInterface, RemoteInterface
      */
     public const int UNPLACED_TTL = 3600;
 
+    /**
+     * @param RateLimiterInterface|null $rateLimiter the public instance's quota, left aside for any other
+     */
     public function __construct(
-        private readonly ?HttpClientInterface $httpClient = null,
+        HttpClientInterface $httpClient,
         private readonly ?string $baseUrl = null,
-        private readonly string $userAgent = 'wexample-symfony-remote-nominatim',
+        string $userAgent = 'wexample-symfony-remote-nominatim',
         private readonly ?string $email = null,
         private readonly ?CacheInterface $cache = null,
-        private readonly ?RateLimiterInterface $rateLimiter = null,
+        ?RateLimiterInterface $rateLimiter = null,
+        ClientOptions $options = new ClientOptions(),
     ) {
+        parent::__construct(
+            $httpClient,
+            $options,
+            ['User-Agent' => $userAgent],
+            // Told apart when the client is built rather than the container: the URL is most often an environment variable.
+            self::PUBLIC_HOST === parse_url((string) $baseUrl, PHP_URL_HOST) ? $rateLimiter : null,
+        );
     }
 
     public function getKey(): string
     {
-        return 'nominatim';
+        return self::KEY;
     }
 
     public function getLabel(): string
@@ -56,18 +75,24 @@ class NominatimClient implements GeocoderInterface, RemoteInterface
         return 'Nominatim';
     }
 
-    public function checkStatus(): RemoteStatus
+    protected function probe(): RemoteStatus
     {
-        if (! $this->isConfigured()) {
-            return RemoteStatus::unconfigured('No Nominatim URL.');
-        }
-
-        $response = $this->request('/status', ['format' => 'json']);
-
         // A Nominatim still importing its data answers, but with a non-zero status.
-        return 200 === $response->getStatusCode() && 0 === ($response->toArray(false)['status'] ?? null)
+        return $this->ask('/status', ['format' => 'json'], static fn (ResponseInterface $response): RemoteStatus => 200 === $response->getStatusCode() && 0 === ($response->toArray(false)['status'] ?? null)
             ? RemoteStatus::up()
-            : RemoteStatus::down('HTTP '.$response->getStatusCode().': '.$response->getContent(false));
+            : RemoteStatus::down('HTTP '.$response->getStatusCode().': '.$response->getContent(false)));
+    }
+
+    protected function getUnconfiguredReason(): ?string
+    {
+        return '' === (string) $this->baseUrl ? 'No Nominatim URL (wexample_symfony_remote_nominatim.url).' : null;
+    }
+
+    protected function createException(
+        string $message,
+        ?Throwable $previous = null
+    ): RuntimeException {
+        return new NominatimException($message, $previous);
     }
 
     public function geocode(PostalAddressInterface $address): ?GeoPoint
@@ -113,39 +138,34 @@ class NominatimClient implements GeocoderInterface, RemoteInterface
      */
     private function search(array $query): ?GeoPoint
     {
-        $response = $this->request('/search', [...$query, 'format' => 'jsonv2', 'limit' => 1]);
+        return $this->ask('/search', [...$query, 'format' => 'jsonv2', 'limit' => 1], static function (ResponseInterface $response): ?GeoPoint {
+            if (200 !== $response->getStatusCode()) {
+                throw new NominatimException('Nominatim refused the search (HTTP '.$response->getStatusCode().'): '.$response->getContent(false));
+            }
 
-        if (200 !== $response->getStatusCode()) {
-            throw new NominatimException('Nominatim refused the search (HTTP '.$response->getStatusCode().'): '.$response->getContent(false));
-        }
+            $match = $response->toArray()[0] ?? null;
 
-        $match = $response->toArray()[0] ?? null;
-
-        return $match ? new GeoPoint((float) $match['lat'], (float) $match['lon']) : null;
+            return $match ? new GeoPoint((float) $match['lat'], (float) $match['lon']) : null;
+        });
     }
 
-    public function isConfigured(): bool
-    {
-        return null !== $this->httpClient && null !== $this->baseUrl && '' !== $this->baseUrl;
-    }
-
-    private function request(
+    /**
+     * @template T
+     *
+     * @param array<string, mixed>           $query
+     * @param callable(ResponseInterface): T $read
+     *
+     * @return T
+     */
+    private function ask(
         string $path,
-        array $query
-    ): ResponseInterface {
-        if (! $this->isConfigured()) {
-            throw new NominatimException('Nominatim is not configured (wexample_symfony_remote_nominatim.url).');
-        }
+        array $query,
+        callable $read
+    ): mixed {
+        $this->assertConfigured();
 
-        // Told apart when asked rather than when the container is built: the
-        // URL is most often an environment variable.
-        if (self::PUBLIC_HOST === parse_url((string) $this->baseUrl, PHP_URL_HOST)) {
-            $this->rateLimiter?->acquire();
-        }
-
-        return $this->httpClient->request('GET', rtrim((string) $this->baseUrl, '/').$path, [
+        return $this->request('GET', rtrim((string) $this->baseUrl, '/').$path, [
             'query' => array_filter([...$query, 'email' => $this->email]),
-            'headers' => ['User-Agent' => $this->userAgent],
-        ]);
+        ], $read);
     }
 }

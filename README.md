@@ -1,6 +1,6 @@
 # symfony-remote-nominatim
 
-Version: 3.0.1
+Version: 3.0.2
 
 Geocoder for symfony-geo backed by a Nominatim service (OpenStreetMap), self-hosted or public, declared as a symfony-remote
 
